@@ -1,0 +1,584 @@
+0000              1   ; ISR_example.asm: a) Increments/decrements a sec variable every half second using an ISR for timer 2
+0000              2                    ; b) Generates a 2kHz square wave at pin P1.1 using an ISR for timer 0
+0000              3                    ; c) in the 'main' loop it displays the variable incremented/decremented using the ISR 
+0000              4                    ;    for timer 2 on the LCD.  Also resets it to zero if the 'BOOT' pushbutton connected to P4.5 is pressed.
+0000              5   
+0000              6   ;Timer 2 = Timer
+0000              7   ;Timer 0 = Alarm
+0000              8   
+                 10   $LIST
+0000             12   
+0000             13   ; There is a couple of typos in MODLP51 in the definition of the timer 0/1 reload
+0000             14   ; special function registers (SFRs), so:
+0000             15   
+0000             16   CLK           EQU 22118400 ; Microcontroller system crystal frequency in Hz
+0000             17   TIMER0_RATE   EQU 4096     ; 2048Hz squarewave (peak amplitude of CEM-1203 speaker)
+0000             18   TIMER0_RELOAD EQU ((65536-(CLK/TIMER0_RATE)))
+0000             19   TIMER2_RATE   EQU 1000     ; 1000Hz, for a timer tick of 1ms
+0000             20   TIMER2_RELOAD EQU ((65536-(CLK/TIMER2_RATE)))
+0000             21   
+0000             22   SOUND_OUT     equ P1.1 
+0000             23   ALARM_TOGGLE  equ P2.1
+0000             24   SET_TIME      equ P2.5
+0000             25   SET_HOUR      equ P0.6
+0000             26   SET_MIN       equ P0.3
+0000             27   SET_SEC       equ P0.0
+0000             28   
+0000             29   ; Reset vector
+0000             30   org 0x0000
+0000 020194      31       ljmp main
+0003             32   
+0003             33   ; External interrupt 0 vector (not used in this code)
+0003             34   org 0x0003
+0003 32          35            reti
+0004             36   
+0004             37   ; Timer/Counter 0 overflow interrupt vector
+000B             38   org 0x000B
+000B 02011B      39            ljmp Timer0_ISR
+000E             40   
+000E             41   ; External interrupt 1 vector (not used in this code)
+0013             42   org 0x0013
+0013 32          43            reti
+0014             44   
+0014             45   ; Timer/Counter 1 overflow interrupt vector (not used in this code)
+001B             46   org 0x001B
+001B 32          47            reti
+001C             48   
+001C             49   ; Serial port receive/transmit interrupt vector (not used in this code)
+0023             50   org 0x0023 
+0023 32          51            reti
+0024             52            
+0024             53   ; Timer/Counter 2 overflow interrupt vector
+002B             54   org 0x002B
+002B 020137      55            ljmp Timer2_ISR
+002E             56   
+002E             57   ; In the 8051 we can define direct access variables starting at location 0x30 up to location 0x7F
+0030             58   dseg at 0x30
+0030             59   Count1s:        ds 2 ; Used to determine when a second has passed
+0032             60   sec_counter:    ds 1 ; The sec counter incrememted in the ISR and displayed in the main loop
+0033             61   min_counter:    ds 1
+0034             62   hour_counter:   ds 1
+0035             63   meridiem:       ds 1
+0036             64   alarm_hour:     ds 1
+0037             65   alarm_min:      ds 1
+0038             66   alarm_meridiem: ds 1
+0039             67   alarm_offon:    ds 1
+003A             68   
+003A             69   ; In the 8051 we have variables that are 1-bit in size.  We can use the setb, clr, jb, and jnb
+003A             70   ; instructions with these variables.  This is how you define a 1-bit variable:
+0000             71   bseg
+0000             72   second_flag: dbit 1 ; Set to one in the ISR every time 1000 ms had passed
+0001             73   
+002E             74   cseg
+002E             75   ; These 'equ' must match the hardware wiring
+002E             76   LCD_RS equ P3.2
+002E             77   ;LCD_RW equ PX.X ; Not used in this code, connect the pin to GND
+002E             78   LCD_E  equ P3.3
+002E             79   LCD_D4 equ P3.4
+002E             80   LCD_D5 equ P3.5
+002E             81   LCD_D6 equ P3.6
+002E             82   LCD_D7 equ P3.7
+002E             83   
+                 85   	$LIST
+00DA             87   
+00DA             88   ;                     1234567890123456    <- This helps determine the location of the counter
+00DA 54696D65    89   Initial_Message:  db 'Time  xx:xx:xxx ', 0
+     20207878
+     3A78783A
+     78787820
+     00
+00EB 416C6172    90   Second_Message:   db 'Alarm xx:xxx xxx', 0
+     6D207878
+     3A787878
+     20787878
+     00
+00FC 4F464600    91   Toggle_off:       db 'OFF', 0
+0100 204F4E00    92   Toggle_on:        db ' ON', 0
+0104             93   
+0104             94   ;---------------------------------;
+0104             95   ; Routine to initialize the ISR   ;
+0104             96   ; for timer 0                     ;
+0104             97   ;---------------------------------;
+0104             98   Timer0_Init:
+0104 E589        99            mov a, TMOD
+0106 54F0       100            anl a, #0xf0 ; Clear the bits for timer 0
+0108 4401       101            orl a, #0x01 ; Configure timer 0 as 16-timer
+010A F589       102            mov TMOD, a
+010C 758CEA     103            mov TH0, #high(TIMER0_RELOAD)
+010F 758AE8     104            mov TL0, #low(TIMER0_RELOAD)
+0112            105            ; Set autoreload value
+0112 75F4EA     106            mov RH0, #high(TIMER0_RELOAD)
+0115 75F2E8     107            mov RL0, #low(TIMER0_RELOAD)
+0118 D28C       108       setb TR0
+011A 22         109            ret
+011B            110   
+011B            111   ;---------------------------------;
+011B            112   ; ISR for timer 0.  Set to execute;
+011B            113   ; every 1/4096Hz to generate a    ;
+011B            114   ; 2048 Hz square wave at pin P1.1 ;
+011B            115   ;---------------------------------;
+011B            116   Timer0_ISR:
+011B            117            ;clr TF0  ; According to the data sheet this is done for us already.
+011B            118            ; Connect speaker to P1.1!
+011B B291       119       cpl SOUND_OUT
+011D 32         120            reti
+011E            121   
+011E            122   ;---------------------------------;
+011E            123   ; Routine to initialize the ISR   ;
+011E            124   ; for timer 2                     ;
+011E            125   ;---------------------------------;
+011E            126   Timer2_Init:
+011E 75C800     127            mov T2CON, #0 ; Stop timer/counter.  Autoreload mode.
+0121 75CDA9     128            mov TH2, #high(TIMER2_RELOAD)
+0124 75CC9A     129            mov TL2, #low(TIMER2_RELOAD)
+0127            130            ; Set the reload value
+0127 75CBA9     131            mov RCAP2H, #high(TIMER2_RELOAD)
+012A 75CA9A     132            mov RCAP2L, #low(TIMER2_RELOAD)
+012D            133            ; Init One millisecond interrupt counter.  It is a 16-bit variable made with two 8-bit parts
+012D E4         134            clr a
+012E F530       135            mov Count1s+0, a
+0130 F531       136            mov Count1s+1, a
+0132            137            ; Enable the timer and interrupts
+0132 D2AD       138       setb ET2  ; Enable timer 2 interrupt
+0134 D2CA       139       setb TR2  ; Enable timer 2
+0136 22         140            ret
+0137            141   
+0137            142   ;---------------------------------;
+0137            143   ; ISR for timer 2                 ;
+0137            144   ;---------------------------------;
+0137            145   Timer2_ISR:
+0137 C2CF       146            clr TF2  ; Timer 2 doesn't clear TF2 automatically. Do it in ISR
+0139 B290       147            cpl P1.0 ; To check the interrupt rate with oscilloscope. It must be precisely a 1 ms pulse.
+013B            148            
+013B            149            ; The two registers used in the ISR must be saved in the stack
+013B C0E0       150            push acc
+013D C0D0       151            push psw
+013F            152            
+013F            153            ; Increment the 16-bit one mili second counter
+013F 0530       154            inc Count1s+0    ; Increment the low 8-bits first
+0141 E530       155            mov a, Count1s+0 ; If the low 8-bits overflow, then increment high 8-bits
+0143 7002       156            jnz Inc_Done
+0145 0531       157            inc Count1s+1
+0147            158   
+0147            159   Inc_Done:
+0147            160            ; Check if a second has passed
+0147 E530       161            mov a, Count1s+0
+0149 B4E83D     162            cjne a, #low(1000), Timer2_ISR_done ; Warning: this instruction changes the carry flag!
+014C E531       163            mov a, Count1s+1
+014E B40338     164            cjne a, #high(1000), Timer2_ISR_done
+0151            165            
+0151            166            ; 1 sec have passed.  Set a flag so the main program knows
+0151 D200       167            setb second_flag ; Let the main program know a second had passed
+0153 B28C       168            cpl TR0 ; Enable/disable timer/counter 0. This line creates a beep-silence-beep-silence sound.
+0155            169            ; Reset to zero the milli-seconds counter, it is a 16-bit variable
+0155 E4         170            clr a
+0156 F530       171            mov Count1s+0, a
+0158 F531       172            mov Count1s+1, a
+015A            173            
+015A            174       ; Increment the sec counter
+015A E532       175            mov a, sec_counter
+015C 2401       176            add a, #0x01
+015E D4         177            da a ; Decimal adjust instruction.  Check datasheet for more details!
+015F F532       178            mov sec_counter, a
+0161 B46025     179       cjne a, #0x60, Timer2_ISR_done
+0164 753200     180       mov sec_counter, #0x0
+0167            181       
+0167            182       ; Incrementing the min counter
+0167 E533       183       mov a, min_counter
+0169 2401       184       add a, #0x01
+016B D4         185       da a
+016C F533       186       mov min_counter, a
+016E B46018     187       cjne a, #0x60, Timer2_ISR_done
+0171 753300     188       mov min_counter, #0x0
+0174            189   
+0174            190       ; Incrementing the hour counter
+0174 E534       191       mov a, hour_counter
+0176 2401       192       add a, #0x01
+0178 D4         193       da a
+0179 F534       194       mov hour_counter, a
+017B B4130B     195       cjne a, #0x13, Timer2_ISR_done
+017E 753400     196       mov hour_counter, #0x0
+0181            197   
+0181            198       ; changing between AM and PM
+0181 E535       199       mov a, meridiem
+0183 B44108     200       cjne a, #'A', Change_to_AM 
+0186 753550     201       mov meridiem, #'P'
+0189            202            
+0189            203   Timer2_ISR_done:
+0189 D0D0       204            pop psw
+018B D0E0       205            pop acc
+018D 32         206            reti
+018E            207   
+018E            208   Change_to_AM:
+018E 753541     209       mov meridiem, #'A'
+0191 020189     210       ljmp Timer2_ISR_done
+0194            211   
+0194            212   ;---------------------------------;
+0194            213   ; Main program. Includes hardware ;
+0194            214   ; initialization and 'forever'    ;
+0194            215   ; loop.                           ;
+0194            216   ;---------------------------------;
+0194            217   main:
+0194            218            ; Initialization
+0194 75817F     219       mov SP, #0x7F
+0197 120104     220       lcall Timer0_Init
+019A 12011E     221       lcall Timer2_Init
+019D            222       ; In case you decide to use the pins of P0, configure the port in bidirectional mode:
+019D 75E600     223       mov P0M0, #0
+01A0 75E700     224       mov P0M1, #0
+01A3 D2AF       225       setb EA   ; Enable Global interrupts
+01A5 120088     226       lcall LCD_4BIT
+01A8            227       ; For convenience a few handy macros are included in 'LCD_4bit.inc':
+01A8 C0E0       228            push acc
+01AA 7401       228            mov a, #1
+01AC 14         228            dec a
+01AD 1200BF     228            lcall ?Set_Cursor_1 ; Select column and row
+01B0 D0E0       228            pop acc
+01B2 C083       229            push dph
+01B4 C082       229            push dpl
+01B6 C0E0       229            push acc
+01B8 9000DA     229            mov dptr, #Initial_Message
+01BB 1200B2     229            lcall ?Send_Constant_String
+01BE D0E0       229            pop acc
+01C0 D082       229            pop dpl
+01C2 D083       229            pop dph
+01C4 C0E0       230            push acc
+01C6 7401       230            mov a, #1
+01C8 14         230            dec a
+01C9 1200BD     230            lcall ?Set_Cursor_2 ; Select column and row
+01CC D0E0       230            pop acc
+01CE C083       231            push dph
+01D0 C082       231            push dpl
+01D2 C0E0       231            push acc
+01D4 9000EB     231            mov dptr, #Second_Message
+01D7 1200B2     231            lcall ?Send_Constant_String
+01DA D0E0       231            pop acc
+01DC D082       231            pop dpl
+01DE D083       231            pop dph
+01E0 D200       232       setb second_flag
+01E2 753200     233            mov sec_counter, #0x00
+01E5 753300     234       mov min_counter, #0x00
+01E8 753400     235       mov hour_counter, #0x00
+01EB 753541     236       mov meridiem, #'A'
+01EE 753600     237       mov alarm_hour, #0x00
+01F1 753700     238       mov alarm_min, #0x00
+01F4 753841     239       mov alarm_meridiem, #'A'
+01F7 753900     240       mov alarm_offon, #0x00
+01FA            241            
+01FA            242            ; After initialization the program stays in this 'forever' loop
+01FA            243   loop:
+01FA 20A519     244            jb SET_TIME, min_alarm  ; if the 'BOOT' button is not pressed skip to loop a
+01FD C002       245            push AR2
+01FF 7A32       245            mov R2, #50
+0201 120039     245            lcall ?Wait_Milli_Seconds
+0204 D002       245            pop AR2         ; Debounce delay.  This macro is also in 'LCD_4bit.inc'
+0206 20A50D     246            jb SET_TIME, min_alarm  ; if the 'BOOT' button is not pressed skip
+0209 30A5FD     247            jnb SET_TIME, $                 ; Wait for button release.  The '$' means: jump to same instruction. REPEATS INSTRUCTION
+020C            248            ; A valid press of the 'BOOT' button has been detected, reset the sec counter.
+020C            249            ; But first stop timer 2 and reset the milli-seconds counter, to resync everything.
+020C C2CA       250            clr TR2                 ; Stop timer 2
+020E E4         251            clr a
+020F F530       252            mov Count1s+0, a
+0211 F531       253            mov Count1s+1, a
+0213 0202AD     254            ljmp secpress
+0216            255   
+0216            256   ;checking if alarm time is being configured
+0216            257   min_alarm:
+0216            258   
+0216 208322     259       jb SET_MIN, hour_alarm 
+0219 C002       260            push AR2
+021B 7A32       260            mov R2, #50
+021D 120039     260            lcall ?Wait_Milli_Seconds
+0220 D002       260            pop AR2
+0222 208316     261       jb SET_MIN, hour_alarm
+0225 3083FD     262       jnb SET_MIN, $
+0228            263       
+0228 E537       264       mov a, alarm_min
+022A 2401       265       add a, #0x01
+022C D4         266       da a
+022D F537       267       mov alarm_min, a
+022F B46006     268       cjne a, #0x60, intermediate
+0232 753700     269       mov alarm_min, #0x0
+0235 02038C     270       ljmp loop_b
+0238            271   
+0238            272   intermediate:
+0238 02038C     273       ljmp loop_b
+023B            274   
+023B            275   hour_alarm:
+023B            276   
+023B 20862D     277       jb SET_HOUR, alarm_check 
+023E C002       278            push AR2
+0240 7A32       278            mov R2, #50
+0242 120039     278            lcall ?Wait_Milli_Seconds
+0245 D002       278            pop AR2
+0247 208621     279       jb SET_HOUR, alarm_check
+024A 3086FD     280       jnb SET_HOUR, $
+024D            281       
+024D E536       282       mov a, alarm_hour
+024F 2401       283       add a, #0x01
+0251 D4         284       da a
+0252 F536       285       mov alarm_hour, a
+0254 B413E1     286       cjne a, #0x13, intermediate
+0257 753600     287       mov alarm_hour, #0x0
+025A            288   
+025A E538       289       mov a, alarm_meridiem
+025C B44106     290       cjne a,#'A', Change_to_AM3 
+025F 753850     291       mov alarm_meridiem, #'P'
+0262 02038C     292       ljmp loop_b
+0265            293   
+0265            294   
+0265            295   Change_to_AM3:
+0265 753841     296       mov alarm_meridiem, #'A'
+0268 02038C     297       ljmp loop_b
+026B            298   
+026B            299   alarm_check:
+026B            300   
+026B 20A120     301       jb ALARM_TOGGLE, checktoggle 
+026E C002       302            push AR2
+0270 7A32       302            mov R2, #50
+0272 120039     302            lcall ?Wait_Milli_Seconds
+0275 D002       302            pop AR2
+0277 20A114     303       jb ALARM_TOGGLE, checktoggle
+027A 30A1FD     304       jnb ALARM_TOGGLE, $
+027D            305   
+027D E539       306       mov a, alarm_offon
+027F 2401       307       add a, #0x01
+0281 F539       308       mov alarm_offon, a
+0283 B40224     309       cjne a, #0x02, intermediate2 ;if alarm is being turned on, update clock
+0286 753900     310       mov alarm_offon, #0x00
+0289 C2A9       311       clr ET0
+028B 02038C     312       ljmp loop_b
+028E            313   
+028E            314   checktoggle:
+028E E539       315       mov a, alarm_offon 
+0290 B40003     316       cjne a, #0, comparetime
+0293 02038C     317       ljmp loop_b
+0296            318   
+0296            319   comparetime: ;check if alarm matches the time
+0296 E538       320       mov a, alarm_meridiem ;compare AM, PM
+0298 B5350F     321       cjne a, meridiem, intermediate2
+029B            322   
+029B E536       323       mov a, alarm_hour
+029D B5340A     324       cjne a, hour_counter, intermediate2
+02A0            325   
+02A0 E537       326       mov a, alarm_min
+02A2 B53305     327       cjne a, min_counter, intermediate2
+02A5            328   
+02A5 D2A9       329       setb ET0
+02A7 02038C     330       ljmp loop_b
+02AA            331   
+02AA            332   intermediate2:
+02AA 02038C     333       ljmp loop_b
+02AD            334   
+02AD            335   secpress: ;see if the sec button is pressed 
+02AD 20801F     336       jb SET_SEC, minpress ;if not pressed, check min press
+02B0 C002       337            push AR2
+02B2 7A32       337            mov R2, #50
+02B4 120039     337            lcall ?Wait_Milli_Seconds
+02B7 D002       337            pop AR2
+02B9 208013     338       jb SET_SEC, minpress
+02BC 3080FD     339       jnb SET_SEC, $
+02BF            340       
+02BF E532       341       mov a, sec_counter
+02C1 2401       342       add a, #0x01
+02C3 D4         343       da a
+02C4 F532       344       mov sec_counter, a
+02C6 B46072     345       cjne a, #0x60, updateclock
+02C9 753200     346       mov sec_counter, #0x0
+02CC 02033B     347       ljmp updateclock
+02CF            348   
+02CF            349   minpress:
+02CF 20831F     350       jb SET_MIN, hourpress 
+02D2 C002       351            push AR2
+02D4 7A32       351            mov R2, #50
+02D6 120039     351            lcall ?Wait_Milli_Seconds
+02D9 D002       351            pop AR2
+02DB 208313     352       jb SET_MIN, hourpress
+02DE 3083FD     353       jnb SET_MIN, $
+02E1            354       
+02E1 E533       355       mov a, min_counter
+02E3 2401       356       add a, #0x01
+02E5 D4         357       da a
+02E6 F533       358       mov min_counter, a
+02E8 B46050     359       cjne a, #0x60, updateclock
+02EB 753300     360       mov min_counter, #0x0
+02EE 02033B     361       ljmp updateclock
+02F1            362   
+02F1            363   hourpress: 
+02F1 20862D     364       jb SET_HOUR, starttimer 
+02F4 C002       365            push AR2
+02F6 7A32       365            mov R2, #50
+02F8 120039     365            lcall ?Wait_Milli_Seconds
+02FB D002       365            pop AR2
+02FD 208621     366       jb SET_HOUR, starttimer
+0300 3086FD     367       jnb SET_HOUR, $
+0303            368       
+0303 E534       369       mov a, hour_counter
+0305 2401       370       add a, #0x01
+0307 D4         371       da a
+0308 F534       372       mov hour_counter, a
+030A B4132E     373       cjne a, #0x13, updateclock
+030D 753400     374       mov hour_counter, #0x0
+0310            375   
+0310 E535       376       mov a, meridiem
+0312 B44106     377       cjne a,#'A', Change_to_AM2 
+0315 753550     378       mov meridiem, #'P'
+0318 02033B     379       ljmp updateclock
+031B            380   
+031B            381   Change_to_AM2:
+031B 753541     382       mov meridiem, #'A'
+031E 02033B     383       ljmp updateclock
+0321            384   
+0321            385   starttimer:
+0321 20A514     386       jb SET_TIME, backtosec
+0324 C002       387            push AR2
+0326 7A32       387            mov R2, #50
+0328 120039     387            lcall ?Wait_Milli_Seconds
+032B D002       387            pop AR2
+032D 20A508     388       jb SET_TIME, backtosec
+0330 30A5FD     389       jnb SET_TIME, $
+0333            390   
+0333 D2CA       391            setb TR2                ; Start timer 2
+0335 02038C     392            ljmp loop_b             ; Display the new value
+0338            393   
+0338            394   backtosec:
+0338 0202AD     395       ljmp secpress
+033B            396   
+033B            397   updateclock:
+033B C200       398       clr second_flag ; We clear this flag in the main loop, but it is set in the ISR for timer 2
+033D C0E0       399            push acc
+033F 740D       399            mov a, #13
+0341 14         399            dec a
+0342 1200BF     399            lcall ?Set_Cursor_1 ; Select column and row
+0345 D0E0       399            pop acc     ; the place in the LCD where we want the sec counter value
+0347 C000       400            push ar0
+0349 A832       400            mov r0, sec_counter
+034B 1200C4     400            lcall ?Display_BCD
+034E D000       400            pop ar0 ; This macro is also in 'LCD_4bit.inc'
+0350 C0E0       401            push acc
+0352 740A       401            mov a, #10
+0354 14         401            dec a
+0355 1200BF     401            lcall ?Set_Cursor_1 ; Select column and row
+0358 D0E0       401            pop acc
+035A C000       402            push ar0
+035C A833       402            mov r0, min_counter
+035E 1200C4     402            lcall ?Display_BCD
+0361 D000       402            pop ar0
+0363 C0E0       403            push acc
+0365 7407       403            mov a, #7
+0367 14         403            dec a
+0368 1200BF     403            lcall ?Set_Cursor_1 ; Select column and row
+036B D0E0       403            pop acc
+036D C000       404            push ar0
+036F A834       404            mov r0, hour_counter
+0371 1200C4     404            lcall ?Display_BCD
+0374 D000       404            pop ar0
+0376 C0E0       405            push acc
+0378 740F       405            mov a, #15
+037A 14         405            dec a
+037B 1200BF     405            lcall ?Set_Cursor_1 ; Select column and row
+037E D0E0       405            pop acc
+0380 C0E0       406            push acc
+0382 E535       406            mov a, meridiem
+0384 12007E     406            lcall ?WriteData
+0387 D0E0       406            pop acc
+0389 0202AD     407       ljmp secpress
+038C            408   
+038C            409   loop_b:
+038C C200       410       clr second_flag ; We clear this flag in the main loop, but it is set in the ISR for timer 2
+038E C0E0       411            push acc
+0390 740D       411            mov a, #13
+0392 14         411            dec a
+0393 1200BF     411            lcall ?Set_Cursor_1 ; Select column and row
+0396 D0E0       411            pop acc     ; the place in the LCD where we want the sec counter value
+0398 C000       412            push ar0
+039A A832       412            mov r0, sec_counter
+039C 1200C4     412            lcall ?Display_BCD
+039F D000       412            pop ar0 ; This macro is also in 'LCD_4bit.inc'
+03A1 C0E0       413            push acc
+03A3 740A       413            mov a, #10
+03A5 14         413            dec a
+03A6 1200BF     413            lcall ?Set_Cursor_1 ; Select column and row
+03A9 D0E0       413            pop acc
+03AB C000       414            push ar0
+03AD A833       414            mov r0, min_counter
+03AF 1200C4     414            lcall ?Display_BCD
+03B2 D000       414            pop ar0
+03B4 C0E0       415            push acc
+03B6 7407       415            mov a, #7
+03B8 14         415            dec a
+03B9 1200BF     415            lcall ?Set_Cursor_1 ; Select column and row
+03BC D0E0       415            pop acc
+03BE C000       416            push ar0
+03C0 A834       416            mov r0, hour_counter
+03C2 1200C4     416            lcall ?Display_BCD
+03C5 D000       416            pop ar0
+03C7 C0E0       417            push acc
+03C9 740F       417            mov a, #15
+03CB 14         417            dec a
+03CC 1200BF     417            lcall ?Set_Cursor_1 ; Select column and row
+03CF D0E0       417            pop acc
+03D1 C0E0       418            push acc
+03D3 E535       418            mov a, meridiem
+03D5 12007E     418            lcall ?WriteData
+03D8 D0E0       418            pop acc
+03DA            419   
+03DA            420   
+03DA            421       ;second line
+03DA C0E0       422            push acc
+03DC 7407       422            mov a, #7
+03DE 14         422            dec a
+03DF 1200BD     422            lcall ?Set_Cursor_2 ; Select column and row
+03E2 D0E0       422            pop acc
+03E4 C000       423            push ar0
+03E6 A836       423            mov r0, alarm_hour
+03E8 1200C4     423            lcall ?Display_BCD
+03EB D000       423            pop ar0
+03ED C0E0       424            push acc
+03EF 740A       424            mov a, #10
+03F1 14         424            dec a
+03F2 1200BD     424            lcall ?Set_Cursor_2 ; Select column and row
+03F5 D0E0       424            pop acc
+03F7 C000       425            push ar0
+03F9 A837       425            mov r0, alarm_min
+03FB 1200C4     425            lcall ?Display_BCD
+03FE D000       425            pop ar0
+0400 C0E0       426            push acc
+0402 740C       426            mov a, #12
+0404 14         426            dec a
+0405 1200BD     426            lcall ?Set_Cursor_2 ; Select column and row
+0408 D0E0       426            pop acc
+040A C0E0       427            push acc
+040C E538       427            mov a, alarm_meridiem
+040E 12007E     427            lcall ?WriteData
+0411 D0E0       427            pop acc
+0413 C0E0       428            push acc
+0415 740E       428            mov a, #14
+0417 14         428            dec a
+0418 1200BD     428            lcall ?Set_Cursor_2 ; Select column and row
+041B D0E0       428            pop acc
+041D            429       
+041D E539       430       mov a, alarm_offon
+041F B40015     431       cjne a, #0x00, alarm_on
+0422 C083       432            push dph
+0424 C082       432            push dpl
+0426 C0E0       432            push acc
+0428 9000FC     432            mov dptr, #Toggle_off
+042B 1200B2     432            lcall ?Send_Constant_String
+042E D0E0       432            pop acc
+0430 D082       432            pop dpl
+0432 D083       432            pop dph
+0434 0201FA     433       ljmp loop
+0437            434   
+0437            435   alarm_on:
+0437 C083       436            push dph
+0439 C082       436            push dpl
+043B C0E0       436            push acc
+043D 900100     436            mov dptr, #Toggle_on
+0440 1200B2     436            lcall ?Send_Constant_String
+0443 D0E0       436            pop acc
+0445 D082       436            pop dpl
+0447 D083       436            pop dph
+0449 0201FA     437       ljmp loop
+044C            438   
+044C            439   END
